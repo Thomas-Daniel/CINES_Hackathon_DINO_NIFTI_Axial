@@ -227,7 +227,9 @@ class DINOv3Trainer:
             self.tb_writer = None
 
         # ---- Student ----
-        self.student_backbone = student_backbone.to(self.device)
+        # self.student_backbone = student_backbone.to(self.device)
+        self.student_backbone = student_backbone.to(self.device, dtype=torch.bfloat16)
+        self.teacher_backbone = backbone_factory().to(self.device, dtype=torch.bfloat16)
         embed_dim       = cfg["model"]["embed_dim"]
         dino_out_dim    = cfg["loss"]["dino_out_dim"]
         head_hidden     = cfg["loss"].get("head_hidden",     2048)
@@ -235,10 +237,13 @@ class DINOv3Trainer:
 
         self.dino_head = DINOHead(embed_dim, dino_out_dim,
                                   hidden_dim=head_hidden,
-                                  bottleneck_dim=head_bottleneck).to(self.device)
+                                  bottleneck_dim=head_bottleneck).to(self.device , dtype=torch.bfloat16)
         self.ibot_head = DINOHead(embed_dim, dino_out_dim,
                                   hidden_dim=head_hidden,
-                                  bottleneck_dim=head_bottleneck).to(self.device)
+                                  bottleneck_dim=head_bottleneck).to(self.device, dtype=torch.bfloat16)
+
+        # self.dino_head = DINOHead(...).to(self.device)
+        # self.ibot_head = DINOHead(...).to(self.device, dtype=torch.bfloat16)
 
         # ---- Teacher (EMA, no grad) ----
         # deepcopy fails when nn.utils.weight_norm is applied to any layer
@@ -247,13 +252,17 @@ class DINOv3Trainer:
         self.teacher_backbone = backbone_factory().to(self.device)
         self.teacher_backbone.load_state_dict(student_backbone.state_dict())
         self.teacher_backbone.eval()   # no dropout / drop-path during EMA inference
+
+        # self.teacher_dino_head = DINOHead(...).to(self.device, dtype=torch.bfloat16)
+        # self.teacher_ibot_head = DINOHead(...).to(self.device, dtype=torch.bfloat16)
+
         self.teacher_dino_head = DINOHead(embed_dim, dino_out_dim,
                                           hidden_dim=head_hidden,
-                                          bottleneck_dim=head_bottleneck).to(self.device)
+                                          bottleneck_dim=head_bottleneck).to(self.device, dtype=torch.bfloat16)
         self.teacher_dino_head.load_state_dict(self.dino_head.state_dict())
         self.teacher_ibot_head = DINOHead(embed_dim, dino_out_dim,
                                           hidden_dim=head_hidden,
-                                          bottleneck_dim=head_bottleneck).to(self.device)
+                                          bottleneck_dim=head_bottleneck).to(self.device, dtype=torch.bfloat16)
         self.teacher_ibot_head.load_state_dict(self.ibot_head.state_dict())
         for p in (*self.teacher_backbone.parameters(),
                   *self.teacher_dino_head.parameters(),
@@ -310,15 +319,15 @@ class DINOv3Trainer:
             student_temp    = loss_cfg.get("student_temp",    0.1),
             teacher_temp    = loss_cfg.get("teacher_temp",    0.04),
             center_momentum = loss_cfg.get("center_momentum", 0.9),
-        ).to(self.device)
+        ).to(self.device,  dtype=torch.bfloat16)
         self.ibot_loss = iBOTLoss(
             dino_out_dim,
             student_temp    = loss_cfg.get("student_temp",    0.1),
             teacher_temp    = loss_cfg.get("teacher_temp",    0.04),
             center_momentum = loss_cfg.get("center_momentum", 0.9),
-        ).to(self.device)
+        ).to(self.device,  dtype=torch.bfloat16)
 
-        self.koleo = KoLeoLoss().to(self.device)
+        self.koleo = KoLeoLoss().to(self.device, dtype=torch.bfloat16)
 
         # ---- Optimiser (AdamW + layer-wise LR decay, FlexiCT paper §3) ----
         optim_cfg = cfg["optim"]
@@ -354,7 +363,7 @@ class DINOv3Trainer:
             for pg in self.optimizer.param_groups
         ]
 
-        self.use_bf16          = cfg.get("bf16", True)
+        self.use_bf16          = cfg.get("bf16", False)
         self.grad_ckpt         = cfg.get("grad_ckpt", False)
         self.total_steps       = cfg["training"]["total_steps"]
         self.warmup_steps      = cfg["training"]["warmup_steps"]
@@ -483,10 +492,13 @@ class DINOv3Trainer:
         # The DINO head (CLS tokens only) stays in float32 — output is tiny (batch × 65536).
         with torch.no_grad(), amp_ctx:
             t_out   = self._run_backbone(self.teacher_backbone, global_crops, [None] * n_global)
-            t_cls   = [o["x_norm_clstoken"].float() for o in t_out]  # float32 — tiny
+            # t_cls   = [o["x_norm_clstoken"].float() for o in t_out]  # float32 — tiny
+
+            t_cls   = [o["x_norm_clstoken"] for o in t_out]
+
             t_patch = [o["x_norm_patchtokens"]       for o in t_out]  # BF16 — large
-        with torch.no_grad():                                          # float32 DINO (tiny)
-            t_dino  = [self.teacher_dino_head(c) for c in t_cls]
+        with torch.no_grad(), amp_ctx:
+            t_dino = [self.teacher_dino_head(c) for c in t_cls]
         with torch.no_grad(), amp_ctx:                                 # BF16 iBOT
             t_ibot  = [self.teacher_ibot_head(p) for p in t_patch]
 
@@ -495,10 +507,12 @@ class DINOv3Trainer:
         all_masks = list(global_masks) + [None] * (n_regional + n_local)
         with amp_ctx:
             s_out   = self._run_backbone(self.student_backbone, all_crops, all_masks)
-            s_cls   = [o["x_norm_clstoken"].float() for o in s_out]           # float32 — tiny
+            # s_cls   = [o["x_norm_clstoken"].float() for o in s_out]           # float32 — tiny
+            s_cls   = [o["x_norm_clstoken"] for o in s_out]
             s_patch = [o["x_norm_patchtokens"]       for o in s_out[:n_global]]  # BF16 — large
         # DINO head in float32 (CLS tokens — no memory issue)
-        s_dino  = [self.dino_head(c) for c in s_cls]
+        with amp_ctx:
+            s_dino = [self.dino_head(c) for c in s_cls]
         # iBOT head in BF16 — gradients flow through BF16 autocast correctly
         with amp_ctx:
             s_ibot  = [self.ibot_head(p) for p in s_patch]

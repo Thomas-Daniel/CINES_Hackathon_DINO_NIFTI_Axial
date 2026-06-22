@@ -41,7 +41,7 @@ for _p in _FLEXICT_CANDIDATES:
 from flexi_ct.models import flexi_ct_backbone_base  # type: ignore
 
 from nifti_dino_axial.data.dataset import (
-    NiftiAxialDataset,
+    NpyAxialDataset,
     axial_dinov_collate,
 )
 from nifti_dino_axial.masking import AnatomicallyGuidedMasker
@@ -134,33 +134,18 @@ def load_pretrained_weights(backbone: torch.nn.Module, ckpt_path: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="DINOv3 Phase 1 pre-training on axial NIfTI CT slices"
+        description="DINOv3 Phase 1 pre-training on axial CT slices"
     )
-    parser.add_argument("--config",       required=True)
-    parser.add_argument("--output_dir",   required=True)
-    parser.add_argument("--resume",       default=None, help="Checkpoint to resume from")
-    parser.add_argument("--pretrained",   default=None,
+    parser.add_argument("--config",     required=True)
+    parser.add_argument("--output_dir", required=True)
+    parser.add_argument("--resume",     default=None, help="Checkpoint to resume from")
+    parser.add_argument("--pretrained", default=None,
                         help="DINOv3 / FlexiCT ImageNet pretrained weights to initialise from")
-    parser.add_argument("--max_volumes",  default=None, type=int,
-                        help="Limit number of NIfTI volumes (useful for quick smoke tests)")
-    parser.add_argument("--nifti_dir",   default=None,
-                        help="Override data.nifti_dir from config (e.g. $SCRATCH/ct_nifti)")
+    # --nifti_dir and --max_volumes removed: index is pre-built by preprocessing script
     args = parser.parse_args()
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
-
-    # CLI overrides — must come right after config load so all downstream code
-    # (dataset build, trainer) sees the updated values.
-    if args.nifti_dir:
-        old_index = cfg["data"].get("index_json", None)
-        cfg["data"]["nifti_dir"] = args.nifti_dir
-        # Also relocate index_json into the new nifti_dir so we don't try to
-        # write to the config's placeholder path (e.g. /data/ct_nifti/).
-        if old_index:
-            cfg["data"]["index_json"] = str(
-                Path(args.nifti_dir) / Path(old_index).name
-            )
 
     # ---- Distributed init ----
     if "RANK" in os.environ:
@@ -178,59 +163,48 @@ def main() -> None:
         logger.info(f"Output dir : {args.output_dir}")
 
     # ---- Build transform + masker ----
-    tf_cfg     = cfg.get("transforms", {})
-    mask_cfg   = cfg.get("masking",    {})
+    tf_cfg   = cfg.get("transforms", {})
+    mask_cfg = cfg.get("masking",    {})
 
     transform = AxialDINOvTransform(
         n_global    = cfg["data"].get("n_global",         2),
-        n_regional  = cfg["data"].get("n_regional", 4),
+        n_regional  = cfg["data"].get("n_regional",       0),
         n_local     = cfg["data"].get("n_local",          8),
-        global_size = cfg["data"].get("global_crop_size", 512),
+        global_size = cfg["data"].get("global_crop_size", 256),
         hflip_prob  = tf_cfg.get("hflip_prob",  0.5),
         filter_prob = tf_cfg.get("filter_prob", 0.5),
     )
 
     masker = AnatomicallyGuidedMasker(
-        mask_ratio       = mask_cfg.get("mask_ratio",         0.40),
-        min_aspect       = mask_cfg.get("min_aspect",         0.3),
-        max_aspect       = mask_cfg.get("max_aspect",         3.3),
-        max_block_area   = mask_cfg.get("max_block_area",     0.35),
-        gaussian_sigma   = mask_cfg.get("gaussian_sigma",     None),
-        n_fallback_iters = mask_cfg.get("n_fallback_iters",   50),
+        mask_ratio       = mask_cfg.get("mask_ratio",       0.40),
+        min_aspect       = mask_cfg.get("min_aspect",       0.3),
+        max_aspect       = mask_cfg.get("max_aspect",       3.3),
+        max_block_area   = mask_cfg.get("max_block_area",   0.35),
+        gaussian_sigma   = mask_cfg.get("gaussian_sigma",   None),
+        n_fallback_iters = mask_cfg.get("n_fallback_iters", 50),
     )
 
     # ---- Dataset ----
-    # Build only on rank 0 (scans NIfTI files + writes index_json), then
-    # barrier so other ranks load the already-saved index — avoids a
-    # multi-process write race on the JSON file.
-    data_cfg       = cfg["data"]
-    index_json     = data_cfg.get("index_json", None)
+    # Index is pre-built by preprocess_nifti_to_npy.py — all ranks load directly,
+    # no rank-0 barrier needed.
+    data_cfg = cfg["data"]
+    index_json = data_cfg["index_json"]
 
-    def _build_dataset() -> "NiftiAxialDataset":
-        return NiftiAxialDataset(
-            nifti_dir     = data_cfg["nifti_dir"],
-            transform     = transform,
-            masker        = masker,
-            patch_size    = cfg["model"].get("patch_size", 8),
-            hu_clip       = (
-                data_cfg.get("hu_clip_min", -1000.0),
-                data_cfg.get("hu_clip_max",  1000.0),
-            ),
-            min_body_frac = data_cfg.get("min_body_frac", 0.05),
-            bg_threshold  = data_cfg.get("bg_threshold",  -800.0),
-            index_json    = index_json,
-            cache_size    = data_cfg.get("cache_size",     4),
-            max_volumes   = args.max_volumes,
+    if not Path(index_json).exists():
+        raise FileNotFoundError(
+            f"Slice index not found: {index_json}\n"
+            "Run preprocess_nifti_to_npy.py before launching training."
         )
 
-    if dist.is_initialized() and index_json and not Path(index_json).exists():
-        if is_main:
-            dataset = _build_dataset()   # rank 0 scans + writes the JSON
-        dist.barrier()                   # all others wait
-        if not is_main:
-            dataset = _build_dataset()   # now the JSON exists → fast load
-    else:
-        dataset = _build_dataset()
+    dataset = NpyAxialDataset(
+        index_json    = index_json,
+        transform     = transform,
+        masker        = masker,
+        patch_size    = cfg["model"].get("patch_size",   8),
+        bg_threshold  = data_cfg.get("bg_threshold",    -800.0),
+        min_body_frac = data_cfg.get("min_body_frac",   0.05),
+        cache_size    = data_cfg.get("cache_size",       8),
+    )
 
     if is_main:
         logger.info(f"Dataset: {len(dataset):,} valid axial slices")
@@ -287,3 +261,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    
